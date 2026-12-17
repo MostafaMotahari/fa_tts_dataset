@@ -168,6 +168,20 @@ def generate(
         int | None, typer.Option(min=1, help="Pace request starts across all workers, including application retries")
     ] = None,
     max_calls: Annotated[int | None, typer.Option(min=0, help="Maximum prompt batches, excluding retries")] = None,
+    continue_on_all_errors: Annotated[
+        bool | None,
+        typer.Option(
+            "--retry-all-errors/--no-retry-all-errors",
+            help="Also wait and retry non-transient errors (e.g., temporary 401/403 key expiry) until resolved",
+        ),
+    ] = None,
+    fail_on_transient_errors: Annotated[
+        bool,
+        typer.Option(
+            "--fail-on-transient-errors",
+            help="Stop immediately if a batch fails all retries instead of backing off and continuing",
+        ),
+    ] = False,
     seed: Annotated[int, typer.Option(help="Base RNG seed for deterministic prompt sampling")] = 2026,
 ) -> None:
     """Generate and validate Persian TTS utterances via the Interactions API (Flex or Standard)."""
@@ -182,6 +196,9 @@ def generate(
     resolved_batch = batch_size or settings.batch_size
     resolved_conc = concurrency or settings.concurrency
     resolved_rpm = requests_per_minute or settings.requests_per_minute
+    resolved_retry_all = (
+        settings.continue_on_all_errors if continue_on_all_errors is None else continue_on_all_errors
+    )
     cat_overrides = _parse_category_models(category_model or [])
 
     run_dir = _resolve_run_dir(settings, run_name)
@@ -220,6 +237,16 @@ def generate(
                     description=f"Last: {spec.batch_key} (+{ingest.accepted} rows, {ingest.rejected} rej)",
                 )
 
+            def _on_batch_error(spec, exc: Exception, consecutive: int, delay: float) -> None:
+                console.print(
+                    f"[yellow]Error on {spec.batch_key} ({exc}); "
+                    f"consecutive={consecutive}, backing off {delay:.0f}s and continuing...[/yellow]"
+                )
+                progress.update(
+                    task,
+                    description=f"Waiting {delay:.0f}s after error on {spec.batch_key} ({exc})",
+                )
+
             stats = asyncio.run(
                 _generate_until_stopped(
                     interactions_client,
@@ -235,7 +262,10 @@ def generate(
                     seed=seed,
                     category_models=cat_overrides,
                     max_calls=max_calls,
+                    continue_on_transient_errors=not fail_on_transient_errors,
+                    continue_on_all_errors=resolved_retry_all,
                     on_batch_done=_on_batch,
+                    on_batch_error=_on_batch_error,
                 )
             )
         _render_stats_table(stats, target_hours=target_hours)

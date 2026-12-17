@@ -167,4 +167,5 @@ class AppSettings(BaseSettings):
     requests_per_minute: int | None = Field(default=None, ge=1)
     timeout_seconds: float = 600.0
     output_dir: Path = Path("output")
-    max_retries: int = 4
+    max_retries: int = 6
+    continue_on_all_errors: bool = False

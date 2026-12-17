@@ -12,11 +12,15 @@ from fa_tts_dataset.gemini.batch_api import (
     build_batch_request_line,
     parse_batch_output_line,
 )
-from fa_tts_dataset.gemini.client import GeminiInteractionsClient, extract_interaction_usage
+from fa_tts_dataset.gemini.client import (
+    GeminiInteractionsClient,
+    _extract_safe_api_error_reason,
+    extract_interaction_usage,
+)
 from fa_tts_dataset.pipeline import run_interactive_generation, run_model_benchmark
 from fa_tts_dataset.prompts.seeds import SeedPlanner
 from fa_tts_dataset.prompts.system_prompt import FEW_SHOT_EXAMPLES
-from fa_tts_dataset.schemas import Category
+from fa_tts_dataset.schemas import Category, GeneratedBatch
 from fa_tts_dataset.storage.exporter import DatasetExporter
 from fa_tts_dataset.storage.state_db import StateDB
 
@@ -201,3 +205,23 @@ def test_batch_api_jsonl_build_and_collect(tmp_path: Path) -> None:
     assert summary.accepted == 1
     assert summary.rejected == 0
     db.close()
+
+
+def test_inline_schema_has_no_defs_and_error_reason_is_scrubbed() -> None:
+    schema = GeneratedBatch.inline_json_schema()
+    dumped = json.dumps(schema)
+    assert "$defs" not in dumped
+    assert "$ref" not in dumped
+    assert schema["properties"]["items"]["items"]["type"] == "object"
+
+    exc = RuntimeError("raw")
+    exc.body = {  # type: ignore[attr-defined]
+        "error": {
+            "status": "FAILED_PRECONDITION",
+            "message": "User location is not supported with AIzaSyDummySecretKey1234567890",
+        }
+    }
+    reason = _extract_safe_api_error_reason(exc)
+    assert "FAILED_PRECONDITION" in reason
+    assert "AIzaSyDummy" not in reason
+    assert "[REDACTED]" in reason

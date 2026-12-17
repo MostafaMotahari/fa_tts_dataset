@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
+import time
 from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,6 +21,7 @@ from fa_tts_dataset.config import (
     compute_category_hour_targets,
     estimate_cost_usd,
 )
+from fa_tts_dataset.gemini.client import TransientBatchError
 from fa_tts_dataset.prompts.seeds import BatchPromptSpec, SeedPlanner
 from fa_tts_dataset.schemas import VALID_CATEGORIES, Category, DatasetRow, ValidationResult
 from fa_tts_dataset.storage.durable import atomic_text
@@ -197,7 +200,11 @@ async def run_interactive_generation(
     max_calls: int | None = None,
     stop_requested: asyncio.Event | None = None,
     drain_seconds: float = 5.0,
+    continue_on_transient_errors: bool = True,
+    continue_on_all_errors: bool = False,
+    max_error_backoff_seconds: float = 120.0,
     on_batch_done: Callable[[BatchPromptSpec, BatchIngestResult], None] | None = None,
+    on_batch_error: Callable[[BatchPromptSpec, Exception, int, float], None] | None = None,
 ) -> dict[str, Any]:
     """Run resumable concurrent batch generation until every category reaches target hours."""
     if mode == "batch":
@@ -219,6 +226,8 @@ async def run_interactive_generation(
     estimated_sec = batch_size * DEFAULT_AVG_UTTERANCE_SEC
     openers: dict[Category, list[str]] = {}
     calls_made = 0
+    consecutive_errors = 0
+    pause_until = 0.0
 
     def next_category() -> Category | None:
         # Count work already dispatched so a slow final batch doesn't cause extra requests.
@@ -230,9 +239,24 @@ async def run_interactive_generation(
         return None
 
     async def generate_and_save(spec: BatchPromptSpec) -> None:
+        nonlocal consecutive_errors, pause_until
         cat = spec.category
         model = (category_models or {}).get(cat, default_model)
-        resp = await client.generate_batch(spec, model=model, mode=mode, thinking_level=thinking_level)
+        try:
+            resp = await client.generate_batch(spec, model=model, mode=mode, thinking_level=thinking_level)
+        except Exception as exc:
+            is_transient = isinstance(exc, TransientBatchError)
+            should_continue = continue_on_all_errors or (is_transient and continue_on_transient_errors)
+            if not should_continue:
+                raise
+            in_flight[cat] -= 1
+            consecutive_errors += 1
+            delay = min(max_error_backoff_seconds, 2.0 * (1.5 ** min(consecutive_errors - 1, 10)))
+            pause_until = max(pause_until, time.monotonic() + delay)
+            if on_batch_error is not None:
+                on_batch_error(spec, exc, consecutive_errors, delay)
+            return
+
         # Ingestion and bookkeeping are synchronous on the event loop, with one SQLite writer.
         ingest = ingest_batch_items(
             db,
@@ -247,6 +271,8 @@ async def run_interactive_generation(
             thought_tokens=resp.thought_tokens,
             latency_ms=resp.latency_ms,
         )
+        consecutive_errors = 0
+        pause_until = 0.0
         remaining_sec[cat] = round(remaining_sec[cat] - ingest.added_sec, 2)
         in_flight[cat] -= 1
         if on_batch_done is not None:
@@ -255,6 +281,34 @@ async def run_interactive_generation(
     stop_task = asyncio.create_task(stop_requested.wait()) if stop_requested is not None else None
     try:
         while stop_requested is None or not stop_requested.is_set():
+            has_more_work = any(
+                remaining_sec[c] > round(in_flight[c] * estimated_sec, 2) for c in VALID_CATEGORIES
+            )
+            can_dispatch = has_more_work and (max_calls is None or calls_made < max_calls)
+            if not pending and not can_dispatch:
+                break
+
+            now = time.monotonic()
+            if can_dispatch and pause_until > now:
+                wait_sec = pause_until - now
+                if pending:
+                    waiting = pending if stop_task is None else pending | {stop_task}
+                    done, _ = await asyncio.wait(
+                        waiting, timeout=wait_sec, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if stop_requested is not None and stop_requested.is_set():
+                        done, _ = await asyncio.wait(pending, timeout=drain_seconds)
+                    for task in done:
+                        if task in pending:
+                            pending.remove(task)
+                            task.result()
+                elif stop_requested is not None:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_requested.wait(), timeout=wait_sec)
+                else:
+                    await asyncio.sleep(wait_sec)
+                continue
+
             while len(pending) < concurrency and (max_calls is None or calls_made < max_calls):
                 cat = next_category()
                 if cat is None:
@@ -359,12 +413,17 @@ async def run_model_benchmark(
             _lock: asyncio.Lock = db_lock,
         ) -> None:
             async with semaphore:
-                resp = await client.generate_batch(
-                    spec,
-                    model=_model,
-                    mode=mode,
-                    thinking_level=thinking_level,
-                )
+                try:
+                    resp = await client.generate_batch(
+                        spec,
+                        model=_model,
+                        mode=mode,
+                        thinking_level=thinking_level,
+                    )
+                except TransientBatchError as exc:
+                    async with _lock:
+                        _errs[str(exc)] += 1
+                    return
             async with _lock:
                 ingest = ingest_batch_items(
                     _db,

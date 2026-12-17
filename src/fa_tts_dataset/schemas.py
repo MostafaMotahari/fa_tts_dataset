@@ -112,6 +112,26 @@ class GeneratedBatch(BaseModel):
         description="List of distinct generated Persian TTS utterance rows"
     )
 
+    @classmethod
+    def inline_json_schema(cls) -> dict[str, Any]:
+        """Return a flat JSON Schema without $defs/$ref for Gemini constrained decoding."""
+        item_schema = GeneratedUtterance.model_json_schema()
+        item_schema.pop("title", None)
+        props = item_schema.get("properties", {})
+        for prop_schema in props.values():
+            if isinstance(prop_schema, dict):
+                prop_schema.pop("title", None)
+        return {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": item_schema,
+                }
+            },
+            "required": ["items"],
+        }
+
 
 class DatasetRow(GeneratedUtterance):
     """Validated final JSONL row including deterministic speech duration estimate."""

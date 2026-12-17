@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from fa_tts_dataset.gemini import client as client_module
-from fa_tts_dataset.gemini.client import GeminiInteractionsClient, GenerationResponse
+from fa_tts_dataset.gemini.client import GeminiInteractionsClient, GenerationResponse, TransientBatchError
 from fa_tts_dataset.pipeline import run_interactive_generation
 from fa_tts_dataset.prompts.seeds import SeedPlanner
 from fa_tts_dataset.prompts.system_prompt import FEW_SHOT_EXAMPLES
@@ -142,3 +142,52 @@ async def test_permanent_failure_does_not_retry():
         await client.generate_batch(spec, model="default")
     assert "sensitive message" not in str(exc.value)
     create.assert_awaited_once()
+
+
+async def test_transient_503_errors_backoff_and_continue_to_completion(tmp_path):
+    examples = {ex.category: ex for ex in FEW_SHOT_EXAMPLES}
+    attempts = 0
+    errors_seen = []
+
+    async def generate(spec, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise TransientBatchError("Interactions API error: HTTP 503")
+        return GenerationResponse([examples[spec.category]], 1, 2, 0, 0, None)
+
+    stats = await run(
+        tmp_path,
+        generate,
+        total_hours=0.001,
+        concurrency=1,
+        max_error_backoff_seconds=0.01,
+        on_batch_error=lambda spec, exc, count, delay: errors_seen.append((spec.category, count)),
+    )
+    assert len(errors_seen) == 2
+    assert errors_seen[0][1] == 1
+    assert errors_seen[1][1] == 2
+    assert stats["total_rows"] == 6
+
+
+async def test_continue_on_all_errors_survives_non_transient_runtime_error(tmp_path):
+    examples = {ex.category: ex for ex in FEW_SHOT_EXAMPLES}
+    attempts = 0
+
+    async def generate(spec, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("Interactions API error: HTTP 401")
+        return GenerationResponse([examples[spec.category]], 1, 2, 0, 0, None)
+
+    stats = await run(
+        tmp_path,
+        generate,
+        total_hours=0.001,
+        concurrency=1,
+        continue_on_all_errors=True,
+        max_error_backoff_seconds=0.01,
+    )
+    assert attempts >= 7
+    assert stats["total_rows"] == 6

@@ -296,3 +296,68 @@ class TestMultiKeyStickyProxy(IsolatedAsyncioTestCase):
             self.assertEqual(res.json()["proxy"], "http://p2.invalid:8002")
         # Sticky affinity is preserved (no key migrated across proxies or fell back to direct)
         self.assertEqual(app.state.pool.bindings_snapshot(), bindings_before)
+
+    async def test_503_from_one_slot_fails_over_to_other_healthy_key(self):
+        failing_once = {"k1"}
+
+        async def handler(request, key, proxy):
+            if key in failing_once:
+                failing_once.remove(key)
+                return httpx.Response(503, json={"error": "overloaded"})
+            return httpx.Response(200, json={"key": key, "proxy": proxy})
+
+        relay = await self._boot(
+            ["k1", "k2"],
+            ["http://p1.invalid:8001", "http://p2.invalid:8002"],
+            handler,
+        )
+        for _ in range(2):
+            res = await relay.post("/v1/interactions", json=self.payload)
+            self.assertEqual(res.status_code, 200)
+
+    async def test_400_bad_key_and_geo_blocked_proxy_fail_over_and_forward_api_revision(self):
+        seen_revisions = []
+
+        async def handler(request, key, proxy):
+            seen_revisions.append(request.headers.get("api-revision"))
+            if key == "bad-key":
+                return httpx.Response(
+                    400,
+                    json={"error": {"status": "INVALID_ARGUMENT", "message": "API key not valid."}},
+                )
+            if proxy == "http://geo.invalid:8002":
+                return httpx.Response(
+                    400,
+                    json={"error": {"status": "FAILED_PRECONDITION", "message": "User location is not supported."}},
+                )
+            return httpx.Response(200, json={"key": key, "proxy": proxy})
+
+        relay = await self._boot(
+            ["bad-key", "geo-key", "good-key"],
+            ["http://ok1.invalid:8001", "http://geo.invalid:8002", "http://ok3.invalid:8003"],
+            handler,
+        )
+        for _ in range(3):
+            res = await relay.post(
+                "/v1/interactions",
+                headers={"Api-Revision": "2026-05-20"},
+                json=self.payload,
+            )
+            self.assertEqual(res.status_code, 200)
+        self.assertTrue(all(rev == "2026-05-20" for rev in seen_revisions))
+
+    async def test_400_payload_error_does_not_quarantine_keys(self):
+        async def handler(request, key, proxy):
+            return httpx.Response(
+                400,
+                json={"error": {"status": "INVALID_ARGUMENT", "message": "Unknown model name"}},
+            )
+
+        relay = await self._boot(
+            ["k1", "k2"],
+            ["http://p1.invalid:8001", "http://p2.invalid:8002"],
+            handler,
+        )
+        res = await relay.post("/v1/interactions", json=self.payload)
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(len(self.events), 1)

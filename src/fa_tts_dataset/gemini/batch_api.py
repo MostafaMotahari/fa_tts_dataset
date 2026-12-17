@@ -53,7 +53,7 @@ def build_batch_request_line(
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "generationConfig": {
                 "responseMimeType": "application/json",
-                "responseJsonSchema": GeneratedBatch.model_json_schema(),
+                "responseJsonSchema": GeneratedBatch.inline_json_schema(),
                 "thinkingConfig": {"thinkingLevel": thinking_level.upper()},
             },
         },

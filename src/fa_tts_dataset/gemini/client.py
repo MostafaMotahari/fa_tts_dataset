@@ -22,6 +22,31 @@ from fa_tts_dataset.prompts.system_prompt import SYSTEM_PROMPT
 from fa_tts_dataset.schemas import GeneratedBatch, GeneratedUtterance
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+_SECRET_SCRUB_RE = re.compile(r"(?:AIza[0-9A-Za-z_-]{10,}|Bearer\s+\S+|key=[^\s&]+)")
+
+
+def _extract_safe_api_error_reason(exc: Exception) -> str:
+    """Extract sanitized structured error status/message from API responses."""
+    payload: Any = getattr(exc, "body", None)
+    if payload is None:
+        resp = getattr(exc, "response", None)
+        json_fn = getattr(resp, "json", None)
+        if callable(json_fn):
+            try:
+                payload = json_fn()
+            except Exception:
+                payload = None
+    if not isinstance(payload, dict):
+        return ""
+    err = payload.get("error") if isinstance(payload.get("error"), dict) else payload
+    if not isinstance(err, dict):
+        return ""
+    err_status = str(err.get("status") or "").strip()
+    err_msg = str(err.get("message") or "").strip()
+    parts = [p for p in (err_status, err_msg) if p]
+    if not parts:
+        return ""
+    return _SECRET_SCRUB_RE.sub("[REDACTED]", ": ".join(parts))[:200]
 
 
 class TransientBatchError(RuntimeError):
@@ -147,7 +172,7 @@ class GeminiInteractionsClient:
             raise ValueError("requests_per_minute must be positive")
         self._client = client
         self._max_retries = max_retries
-        self._schema = GeneratedBatch.model_json_schema()
+        self._schema = GeneratedBatch.inline_json_schema()
         self._interval = 60.0 / requests_per_minute if requests_per_minute else 0.0
         self._start_lock = asyncio.Lock()
         self._next_start = 0.0
@@ -201,8 +226,11 @@ class GeminiInteractionsClient:
                         retry_after = headers.get("retry-after", "")
                         delay = int(retry_after) if str(retry_after).isdecimal() else 2.0
                         self._next_start = max(self._next_start, time.monotonic() + delay)
+                    elif status in (500, 502, 503, 504):
+                        self._next_start = max(self._next_start, time.monotonic() + 2.0)
                     detail = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
-                    message = f"Interactions API error: {detail}"
+                    reason = _extract_safe_api_error_reason(exc)
+                    message = f"Interactions API error: {detail}" + (f" ({reason})" if reason else "")
                     if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
                         raise RuntimeError(message) from None
                     raise TransientBatchError(message) from None

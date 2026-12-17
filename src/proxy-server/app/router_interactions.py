@@ -1,5 +1,6 @@
 """Forward non-streaming model requests across balanced provider keys and sticky proxies."""
 
+import json
 import math
 import secrets
 import time
@@ -10,6 +11,8 @@ from fastapi import APIRouter, HTTPException, Request, Response
 
 router = APIRouter()
 
+DEFAULT_API_REVISION = "2026-05-20"
+
 
 def _retry_seconds(value: str) -> int:
     try:
@@ -18,6 +21,44 @@ def _retry_seconds(value: str) -> int:
         return max(1, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
     except (ValueError, TypeError, OverflowError):
         return 2
+
+
+def _classify_400_failover(content: bytes) -> str | None:
+    """Return 'auth' or 'proxy' when HTTP 400 indicates a key or proxy-region failure."""
+    try:
+        data = json.loads(content)
+    except (ValueError, TypeError):
+        return None
+    err = data.get("error") if isinstance(data, dict) and isinstance(data.get("error"), dict) else data
+    if not isinstance(err, dict):
+        return None
+
+    parts = [str(err.get("status") or ""), str(err.get("message") or "")]
+    details = err.get("details")
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict) and "reason" in item:
+                parts.append(str(item["reason"]))
+    text = " ".join(parts).lower()
+
+    if any(
+        needle in text
+        for needle in (
+            "api_key_invalid",
+            "api key not valid",
+            "api key expired",
+            "billing",
+            "service_tier",
+            "not enabled",
+        )
+    ):
+        return "auth"
+    if any(
+        needle in text
+        for needle in ("location is not supported", "failed_precondition", "unsupported region")
+    ):
+        return "proxy"
+    return None
 
 
 @router.post("/v1/interactions")
@@ -44,6 +85,10 @@ async def create_interaction(request: Request) -> Response:
     pool = state.pool
     pool.sync_keys(keys)
 
+    api_revision = request.headers.get("api-revision", "").strip()
+    if not (api_revision and api_revision.isascii() and api_revision.isprintable() and " " not in api_revision):
+        api_revision = DEFAULT_API_REVISION
+
     tried_keys: set[str] = set()
     last_upstream: httpx.Response | None = None
     last_error: tuple[int, str] | None = None
@@ -57,7 +102,11 @@ async def create_interaction(request: Request) -> Response:
         tried_keys.add(slot.key)
 
         try:
-            upstream = await client.post("interactions", headers={"x-goog-api-key": slot.key}, json=body)
+            upstream = await client.post(
+                "interactions",
+                headers={"x-goog-api-key": slot.key, "Api-Revision": api_revision},
+                json=body,
+            )
         except httpx.TimeoutException:
             pool.mark_proxy_error(slot)
             last_error = (504, "Provider request timed out")
@@ -83,6 +132,22 @@ async def create_interaction(request: Request) -> Response:
 
         if upstream.status_code in (401, 403):
             pool.mark_auth_failed(slot)
+            last_upstream = upstream
+            continue
+
+        if upstream.status_code == 400:
+            kind = _classify_400_failover(upstream.content)
+            if kind == "auth":
+                pool.mark_auth_failed(slot)
+                last_upstream = upstream
+                continue
+            if kind == "proxy":
+                pool.mark_proxy_error(slot, penalty_seconds=300.0)
+                last_upstream = upstream
+                continue
+
+        if upstream.status_code in (500, 502, 503, 504):
+            pool.mark_proxy_error(slot)
             last_upstream = upstream
             continue
 
