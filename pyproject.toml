@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fa-tts-dataset"
+version = "0.1.0"
+description = "Persian 500-hour TTS dataset batch generator, validator, and quota tracker powered by the Gemini API."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "google-genai>=3.8.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "python-dotenv>=1.0.0",
+    "rich>=13.9.0",
+    "socksio>=1.0.0",
+    "tenacity>=9.0.0",
+    "typer>=0.15.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+fa-tts = "fa_tts_dataset.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["fa_tts_dataset*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]

@@ -1,0 +1,16 @@
+.venv/
+.env
+output/
+*.db
+*.db-shm
+*.db-wal
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local provider credentials and outbound proxy settings
+/secrets/

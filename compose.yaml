@@ -1,0 +1,37 @@
+services:
+  proxy-server:
+    build: ./src/proxy-server
+    environment:
+      PROVIDER_BASE_URL: ${PROVIDER_BASE_URL:-}
+    volumes:
+      - ./secrets:/run/secrets:ro
+    networks: [dataset, outbound]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  generator:
+    build: .
+    stop_grace_period: 30s
+    depends_on:
+      proxy-server:
+        condition: service_healthy
+    environment:
+      FA_TTS_PROXY_URL: http://proxy-server:8000
+      FA_TTS_MODEL: ${FA_TTS_MODEL:-}
+      FA_TTS_THINKING_LEVEL: ${FA_TTS_THINKING_LEVEL:-low}
+      FA_TTS_CONCURRENCY: ${FA_TTS_CONCURRENCY:-8}
+      FA_TTS_BATCH_SIZE: ${FA_TTS_BATCH_SIZE:-25}
+      FA_TTS_REQUESTS_PER_MINUTE: ${FA_TTS_REQUESTS_PER_MINUTE:-}
+      FA_TTS_OUTPUT_DIR: /app/output
+    volumes:
+      - ./output:/app/output
+      - ./secrets/relay_token.txt:/run/secrets/relay_token.txt:ro
+    networks: [dataset]
+
+networks:
+  dataset:
+    internal: true
+  outbound: {}

@@ -1,0 +1,4 @@
+"""Persian 500-hour TTS dataset generator and validator package."""
+
+__all__ = ["__version__"]
+__version__ = "0.1.0"
