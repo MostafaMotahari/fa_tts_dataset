@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+import logging
 import signal
 import sqlite3
 import threading
 from collections import Counter
-from contextlib import closing, nullcontext
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Annotated
 
@@ -113,6 +115,58 @@ def _render_stats_table(stats: dict, target_hours: float | None = None) -> None:
         f"[bold]Est. Cost:[/bold] ${api['cost_usd']:.4f}"
     )
 
+    top_api = stats.get("top_api_errors") or []
+    top_rej = stats.get("top_rejection_errors") or []
+    if top_api or top_rej:
+        err_table = Table(title="Most Occurred Errors (API & Validation)")
+        err_table.add_column("Source", style="yellow")
+        err_table.add_column("Count", justify="right", style="red")
+        err_table.add_column("Error / Reason", style="white")
+        for entry in top_api[:8]:
+            err_table.add_row("API", f"{entry['count']:,}", entry["error"])
+        for entry in top_rej[:8]:
+            sample = entry.get("sample") or entry["error"]
+            err_table.add_row("Validation", f"{entry['count']:,}", sample)
+        console.print(err_table)
+
+    recent_api = stats.get("recent_api_errors") or []
+    if recent_api:
+        console.print("[bold yellow]Recent API errors:[/bold yellow]")
+        for item in recent_api[:5]:
+            console.print(
+                f"  - [{item['created_at']}] {item['batch_key']} ({item['model']}): {item['error_message']}"
+            )
+
+
+@contextmanager
+def _run_log_context(run_dir: Path) -> Iterator[Path]:
+    """Attach a run-scoped file logger and console warning handler."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_path = run_dir / "run.log"
+    pkg_logger = logging.getLogger("fa_tts_dataset")
+    prev_level = pkg_logger.level
+    pkg_logger.setLevel(logging.INFO)
+
+    fmt = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(fmt)
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setLevel(logging.WARNING)
+    stream_handler.setFormatter(fmt)
+
+    pkg_logger.addHandler(file_handler)
+    pkg_logger.addHandler(stream_handler)
+    try:
+        yield log_path
+    finally:
+        pkg_logger.removeHandler(file_handler)
+        pkg_logger.removeHandler(stream_handler)
+        file_handler.close()
+        stream_handler.close()
+        pkg_logger.setLevel(prev_level)
+
 
 def _open_writer(run_dir: Path, restore_from: Path | None = None) -> StateDB:
     try:
@@ -216,59 +270,61 @@ def generate(
 
     db = _open_writer(run_dir)
     try:
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TextColumn("{task.completed:.2f}/{task.total:.2f} h"),
-            TimeElapsedColumn(),
-            console=console,
-        ) as progress:
-            task = progress.add_task("Generating audio text corpus", total=target_hours)
-            done_sec = sum(c["duration_sec"] for c in db.get_progress_by_category().values())
-            progress.update(task, completed=min(target_hours, done_sec / 3600))
+        with _run_log_context(run_dir) as log_path:
+            console.print(f"Logging detailed errors and batch events to [green]{log_path}[/green]")
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TextColumn("{task.completed:.2f}/{task.total:.2f} h"),
+                TimeElapsedColumn(),
+                console=console,
+            ) as progress:
+                task = progress.add_task("Generating audio text corpus", total=target_hours)
+                done_sec = sum(c["duration_sec"] for c in db.get_progress_by_category().values())
+                progress.update(task, completed=min(target_hours, done_sec / 3600))
 
-            def _on_batch(spec, ingest) -> None:
-                nonlocal done_sec
-                done_sec += ingest.added_sec
-                progress.update(
-                    task,
-                    completed=min(target_hours, done_sec / 3600),
-                    description=f"Last: {spec.batch_key} (+{ingest.accepted} rows, {ingest.rejected} rej)",
-                )
+                def _on_batch(spec, ingest) -> None:
+                    nonlocal done_sec
+                    done_sec += ingest.added_sec
+                    progress.update(
+                        task,
+                        completed=min(target_hours, done_sec / 3600),
+                        description=f"Last: {spec.batch_key} (+{ingest.accepted} rows, {ingest.rejected} rej)",
+                    )
 
-            def _on_batch_error(spec, exc: Exception, consecutive: int, delay: float) -> None:
-                console.print(
-                    f"[yellow]Error on {spec.batch_key} ({exc}); "
-                    f"consecutive={consecutive}, backing off {delay:.0f}s and continuing...[/yellow]"
-                )
-                progress.update(
-                    task,
-                    description=f"Waiting {delay:.0f}s after error on {spec.batch_key} ({exc})",
-                )
+                def _on_batch_error(spec, exc: Exception, consecutive: int, delay: float) -> None:
+                    console.print(
+                        f"[yellow]Error on {spec.batch_key} ({exc}); "
+                        f"consecutive={consecutive}, backing off {delay:.0f}s and continuing...[/yellow]"
+                    )
+                    progress.update(
+                        task,
+                        description=f"Waiting {delay:.0f}s after error on {spec.batch_key} ({exc})",
+                    )
 
-            stats = asyncio.run(
-                _generate_until_stopped(
-                    interactions_client,
-                    db,
-                    exporter,
-                    run_dir=run_dir,
-                    total_hours=target_hours,
-                    default_model=resolved_model,
-                    mode=mode,
-                    thinking_level=resolved_thinking,
-                    batch_size=resolved_batch,
-                    concurrency=resolved_conc,
-                    seed=seed,
-                    category_models=cat_overrides,
-                    max_calls=max_calls,
-                    continue_on_transient_errors=not fail_on_transient_errors,
-                    continue_on_all_errors=resolved_retry_all,
-                    on_batch_done=_on_batch,
-                    on_batch_error=_on_batch_error,
+                stats = asyncio.run(
+                    _generate_until_stopped(
+                        interactions_client,
+                        db,
+                        exporter,
+                        run_dir=run_dir,
+                        total_hours=target_hours,
+                        default_model=resolved_model,
+                        mode=mode,
+                        thinking_level=resolved_thinking,
+                        batch_size=resolved_batch,
+                        concurrency=resolved_conc,
+                        seed=seed,
+                        category_models=cat_overrides,
+                        max_calls=max_calls,
+                        continue_on_transient_errors=not fail_on_transient_errors,
+                        continue_on_all_errors=resolved_retry_all,
+                        on_batch_done=_on_batch,
+                        on_batch_error=_on_batch_error,
+                    )
                 )
-            )
-        _render_stats_table(stats, target_hours=target_hours)
+            _render_stats_table(stats, target_hours=target_hours)
     finally:
         db.close()
 
@@ -393,19 +449,20 @@ def benchmark(
         f"hours={hours} mode={mode} thinking={resolved_thinking}"
     )
 
-    summary = asyncio.run(
-        run_model_benchmark(
-            interactions_client,
-            output_root=settings.output_dir,
-            models=model_list,
-            benchmark_hours=hours,
-            mode=mode,
-            thinking_level=resolved_thinking,
-            batch_size=batch_size,
-            concurrency=concurrency,
-            seed=seed,
+    with _run_log_context(settings.output_dir):
+        summary = asyncio.run(
+            run_model_benchmark(
+                interactions_client,
+                output_root=settings.output_dir,
+                models=model_list,
+                benchmark_hours=hours,
+                mode=mode,
+                thinking_level=resolved_thinking,
+                batch_size=batch_size,
+                concurrency=concurrency,
+                seed=seed,
+            )
         )
-    )
 
     table = Table(title="Model Benchmark Comparison")
     table.add_column("Model", style="magenta")
@@ -433,6 +490,9 @@ def benchmark(
             p500,
         )
     console.print(table)
+    for m_name, rep in summary["models"].items():
+        if rep.get("top_errors"):
+            console.print(f"[yellow]Top errors for {m_name}:[/yellow] {rep['top_errors'][:5]}")
     console.print(f"Saved report to [green]{summary['benchmark_dir']}/summary.json[/green] and [green]samples.md[/green]")
 
 

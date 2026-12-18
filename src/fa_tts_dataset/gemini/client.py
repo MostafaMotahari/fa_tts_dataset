@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -23,26 +24,34 @@ from fa_tts_dataset.schemas import GeneratedBatch, GeneratedUtterance
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 _SECRET_SCRUB_RE = re.compile(r"(?:AIza[0-9A-Za-z_-]{10,}|Bearer\s+\S+|key=[^\s&]+)")
+logger = logging.getLogger("fa_tts_dataset.gemini")
 
 
 def _extract_safe_api_error_reason(exc: Exception) -> str:
     """Extract sanitized structured error status/message from API responses."""
     payload: Any = getattr(exc, "body", None)
-    if payload is None:
-        resp = getattr(exc, "response", None)
+    resp = getattr(exc, "response", None)
+    if payload is None and resp is not None:
         json_fn = getattr(resp, "json", None)
         if callable(json_fn):
             try:
                 payload = json_fn()
             except Exception:
                 payload = None
+        if payload is None:
+            raw_text = getattr(resp, "text", None)
+            if isinstance(raw_text, str) and raw_text.strip():
+                cleaned = " ".join(raw_text.split())
+                return _SECRET_SCRUB_RE.sub("[REDACTED]", cleaned)[:200]
+    if isinstance(payload, str) and payload.strip():
+        return _SECRET_SCRUB_RE.sub("[REDACTED]", " ".join(payload.split()))[:200]
     if not isinstance(payload, dict):
         return ""
     err = payload.get("error") if isinstance(payload.get("error"), dict) else payload
     if not isinstance(err, dict):
         return ""
-    err_status = str(err.get("status") or "").strip()
-    err_msg = str(err.get("message") or "").strip()
+    err_status = str(err.get("status") or err.get("code") or err.get("type") or "").strip()
+    err_msg = str(err.get("message") or err.get("detail") or "").strip()
     parts = [p for p in (err_status, err_msg) if p]
     if not parts:
         return ""
@@ -231,13 +240,30 @@ class GeminiInteractionsClient:
                     detail = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
                     reason = _extract_safe_api_error_reason(exc)
                     message = f"Interactions API error: {detail}" + (f" ({reason})" if reason else "")
+                    attempt_num = attempt.retry_state.attempt_number
                     if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
+                        logger.error("Permanent error batch=%s model=%s: %s", spec.batch_key, model, message)
                         raise RuntimeError(message) from None
+                    logger.warning(
+                        "Retryable error attempt %d/%d batch=%s model=%s: %s",
+                        attempt_num,
+                        self._max_retries,
+                        spec.batch_key,
+                        model,
+                        message,
+                    )
                     raise TransientBatchError(message) from None
 
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 raw_output = getattr(interaction, "output_text", None)
                 if not raw_output:
+                    logger.warning(
+                        "Empty output_text attempt %d/%d batch=%s model=%s",
+                        attempt.retry_state.attempt_number,
+                        self._max_retries,
+                        spec.batch_key,
+                        model,
+                    )
                     raise TransientBatchError("Empty output_text returned from interaction")
 
                 cleaned_json = strip_json_fences(raw_output)
@@ -252,6 +278,14 @@ class GeminiInteractionsClient:
                         else:
                             raise
                     except Exception as inner_exc:
+                        logger.warning(
+                            "Invalid JSON attempt %d/%d batch=%s model=%s: %s",
+                            attempt.retry_state.attempt_number,
+                            self._max_retries,
+                            spec.batch_key,
+                            model,
+                            inner_exc,
+                        )
                         raise TransientBatchError(
                             f"Invalid structured JSON response: {inner_exc}"
                         ) from exc

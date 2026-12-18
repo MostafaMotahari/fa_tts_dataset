@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import time
 from collections import Counter, deque
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from fa_tts_dataset.gemini.client import GeminiInteractionsClient
 
 DEFAULT_AVG_UTTERANCE_SEC = 5.6
+logger = logging.getLogger("fa_tts_dataset.pipeline")
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,14 +247,30 @@ async def run_interactive_generation(
         try:
             resp = await client.generate_batch(spec, model=model, mode=mode, thinking_level=thinking_level)
         except Exception as exc:
+            with contextlib.suppress(Exception):
+                db.record_api_error(
+                    batch_key=spec.batch_key,
+                    model=model,
+                    category=cat,
+                    error_message=str(exc),
+                )
             is_transient = isinstance(exc, TransientBatchError)
             should_continue = continue_on_all_errors or (is_transient and continue_on_transient_errors)
             if not should_continue:
+                logger.error("Stopping on non-transient error batch=%s model=%s: %s", spec.batch_key, model, exc)
                 raise
             in_flight[cat] -= 1
             consecutive_errors += 1
             delay = min(max_error_backoff_seconds, 2.0 * (1.5 ** min(consecutive_errors - 1, 10)))
             pause_until = max(pause_until, time.monotonic() + delay)
+            logger.warning(
+                "Error batch=%s model=%s consecutive=%d backoff=%.1fs: %s",
+                spec.batch_key,
+                model,
+                consecutive_errors,
+                delay,
+                exc,
+            )
             if on_batch_error is not None:
                 on_batch_error(spec, exc, consecutive_errors, delay)
             return
@@ -275,6 +293,15 @@ async def run_interactive_generation(
         pause_until = 0.0
         remaining_sec[cat] = round(remaining_sec[cat] - ingest.added_sec, 2)
         in_flight[cat] -= 1
+        if ingest.accepted == 0 and ingest.rejected > 0:
+            top_rej = Counter(e.split(":", 1)[0] for e in ingest.errors).most_common(3)
+            logger.warning(
+                "Batch %s yielded 0/%d accepted (model=%s); top rejections: %s",
+                spec.batch_key,
+                ingest.rejected + ingest.duplicates,
+                model,
+                top_rej,
+            )
         if on_batch_done is not None:
             on_batch_done(spec, ingest)
 
@@ -420,7 +447,15 @@ async def run_model_benchmark(
                         mode=mode,
                         thinking_level=thinking_level,
                     )
-                except TransientBatchError as exc:
+                except Exception as exc:
+                    with contextlib.suppress(Exception):
+                        _db.record_api_error(
+                            batch_key=spec.batch_key,
+                            model=_model,
+                            category=spec.category,
+                            error_message=str(exc),
+                        )
+                    logger.warning("Benchmark error model=%s batch=%s: %s", _model, spec.batch_key, exc)
                     async with _lock:
                         _errs[str(exc)] += 1
                     return

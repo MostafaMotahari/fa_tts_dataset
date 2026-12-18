@@ -194,6 +194,16 @@ class StateDB:
 
                 CREATE INDEX IF NOT EXISTS idx_api_batch_key ON api_calls(batch_key);
 
+                CREATE TABLE IF NOT EXISTS api_errors (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_key TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    error_message TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_api_errors_msg ON api_errors(error_message);
+
                 CREATE TABLE IF NOT EXISTS quarantine (
                     id INTEGER PRIMARY KEY,
                     payload TEXT NOT NULL
@@ -377,6 +387,24 @@ class StateDB:
                 ),
             )
 
+    def record_api_error(
+        self,
+        *,
+        batch_key: str,
+        model: str,
+        category: str,
+        error_message: str,
+    ) -> None:
+        """Persist a failed API/batch call reason for diagnostics and top-error reporting."""
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO api_errors (batch_key, model, category, error_message, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (batch_key, model, category, error_message[:300], _utc_now()),
+            )
+
     def register_batch_job(
         self,
         *,
@@ -539,6 +567,64 @@ class StateDB:
             else 0.0
         )
 
+        has_api_errors = (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_errors'"
+            ).fetchone()
+            is not None
+        )
+        top_api_errors: list[dict[str, Any]] = []
+        recent_api_errors: list[dict[str, Any]] = []
+        if has_api_errors:
+            err_rows = self._conn.execute(
+                """
+                SELECT error_message, COUNT(*) AS cnt, MAX(created_at) AS last_seen
+                FROM api_errors
+                GROUP BY error_message
+                ORDER BY cnt DESC, last_seen DESC
+                LIMIT 10
+                """
+            ).fetchall()
+            top_api_errors = [
+                {"error": str(r["error_message"]), "count": int(r["cnt"]), "last_seen": str(r["last_seen"])}
+                for r in err_rows
+            ]
+            recent_rows = self._conn.execute(
+                """
+                SELECT created_at, batch_key, model, error_message
+                FROM api_errors
+                ORDER BY id DESC
+                LIMIT 5
+                """
+            ).fetchall()
+            recent_api_errors = [dict(r) for r in recent_rows]
+
+        rejection_counts: Counter[str] = Counter()
+        rejection_samples: dict[str, str] = {}
+        has_quarantine = (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quarantine'"
+            ).fetchone()
+            is not None
+        )
+        if has_quarantine:
+            for q_row in self._conn.execute("SELECT payload FROM quarantine"):
+                try:
+                    rec = json.loads(q_row["payload"])
+                except (ValueError, TypeError):
+                    continue
+                for err in rec.get("errors") or []:
+                    err_str = str(err)
+                    code = err_str.split(":", 1)[0]
+                    rejection_counts[code] += 1
+                    if code not in rejection_samples:
+                        rejection_samples[code] = err_str[:120]
+
+        top_rejection_errors = [
+            {"error": code, "count": cnt, "sample": rejection_samples.get(code, code)}
+            for code, cnt in rejection_counts.most_common(10)
+        ]
+
         return {
             "total_rows": total_rows,
             "total_duration_sec": round(total_sec, 2),
@@ -565,4 +651,7 @@ class StateDB:
                 "duplicate_count": int(api_row["duplicate_count"]),
                 "pass_rate": pass_rate,
             },
+            "top_api_errors": top_api_errors,
+            "recent_api_errors": recent_api_errors,
+            "top_rejection_errors": top_rejection_errors,
         }

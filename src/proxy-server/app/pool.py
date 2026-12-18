@@ -1,12 +1,29 @@
 """Sticky 1-to-1 key-to-proxy assignment and balanced slot scheduling."""
 
 import hashlib
+import logging
 import math
 import time
 from collections import Counter
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
+
+logger = logging.getLogger("proxy_server.pool")
+
+
+def key_fingerprint(key: str) -> str:
+    """Return a non-reversible short identifier safe for logs."""
+    return "key#" + hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def sanitize_proxy_label(proxy_url: str | None) -> str:
+    """Return scheme://host:port without proxy credentials for safe logging."""
+    if not proxy_url:
+        return "direct"
+    parts = urlsplit(proxy_url)
+    return f"{parts.scheme}://{parts.hostname}:{parts.port}" if parts.hostname else "proxy"
 
 
 def _hrw_score(key: str, proxy: str) -> bytes:
@@ -55,6 +72,17 @@ class KeyProxyPool:
     def proxies(self) -> tuple[str | None, ...]:
         return self._proxies
 
+    def _log_bindings(self, key_tuple: tuple[str, ...]) -> None:
+        binding_summary = ", ".join(
+            f"{key_fingerprint(k)}->{sanitize_proxy_label(self._slots[k].proxy_url)}" for k in key_tuple
+        )
+        logger.info(
+            "Key/proxy pool synced: %d key(s) across %d proxy target(s) [%s]",
+            len(key_tuple),
+            len(self._proxies),
+            binding_summary,
+        )
+
     def sync_keys(self, keys: list[str]) -> None:
         """Reconcile active keys while preserving sticky key->proxy bindings as long as possible."""
         key_tuple = tuple(keys)
@@ -76,6 +104,7 @@ class KeyProxyPool:
                 else:
                     self._slots[key].proxy_url = sole_proxy
             self._last_key_tuple = key_tuple
+            self._log_bindings(key_tuple)
             return
 
         # Multi-proxy sticky matching:
@@ -127,6 +156,7 @@ class KeyProxyPool:
                 self._slots[key] = KeySlot(key=key, proxy_url=chosen)
 
         self._last_key_tuple = key_tuple
+        self._log_bindings(key_tuple)
 
     def acquire_slot(
         self,

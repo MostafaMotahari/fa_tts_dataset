@@ -361,3 +361,4 @@ class TestMultiKeyStickyProxy(IsolatedAsyncioTestCase):
         res = await relay.post("/v1/interactions", json=self.payload)
         self.assertEqual(res.status_code, 400)
         self.assertEqual(len(self.events), 1)
+        self.assertEqual(app.state.error_counts["HTTP 400: INVALID_ARGUMENT: Unknown model name"], 1)

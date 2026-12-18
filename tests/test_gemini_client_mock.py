@@ -225,3 +225,12 @@ def test_inline_schema_has_no_defs_and_error_reason_is_scrubbed() -> None:
     assert "FAILED_PRECONDITION" in reason
     assert "AIzaSyDummy" not in reason
     assert "[REDACTED]" in reason
+
+    # FastAPI proxy {"detail": ...} and plain text fallback
+    proxy_exc = RuntimeError("raw")
+    proxy_exc.response = SimpleNamespace(json=lambda: {"detail": "Provider connection failed"})  # type: ignore[attr-defined]
+    assert _extract_safe_api_error_reason(proxy_exc) == "Provider connection failed"
+
+    text_exc = RuntimeError("raw")
+    text_exc.response = SimpleNamespace(json=None, text="Bad Gateway from upstream")  # type: ignore[attr-defined]
+    assert _extract_safe_api_error_reason(text_exc) == "Bad Gateway from upstream"

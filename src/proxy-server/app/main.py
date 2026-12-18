@@ -1,5 +1,7 @@
 """Private, database-free relay for one Interactions-compatible provider."""
 
+import logging
+from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
@@ -8,6 +10,12 @@ from fastapi import FastAPI
 from app.config import Settings
 from app.pool import KeyProxyPool
 from app.router_interactions import router
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("proxy_server")
 
 
 @asynccontextmanager
@@ -31,7 +39,9 @@ async def lifespan(app: FastAPI):
             clients_by_proxy[proxy_url] = client
 
         app.state.config = config
+        app.state.error_counts = Counter()
         app.state.pool = KeyProxyPool(clients_by_proxy, initial_keys=config.provider_keys())
+        logger.info("Relay ready: target=%s proxies=%d", config.base_url, len(clients_by_proxy))
         yield
 
 

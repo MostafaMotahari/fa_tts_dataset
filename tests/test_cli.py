@@ -36,9 +36,20 @@ def test_cli_validate_stats_and_export(tmp_path: Path, monkeypatch) -> None:
     assert res_val.exit_code == 0, res_val.output
     assert "6/6 valid (100.0%)" in res_val.output
 
+    db_ro = StateDB(run_dir / "state.db")
+    db_ro.record_api_error(
+        batch_key="narr_000002",
+        model="custom-model",
+        category="narrative",
+        error_message="Interactions API error: HTTP 400 (Unknown model)",
+    )
+    db_ro.close()
+
     res_stats = runner.invoke(app, ["stats", "--run-name", "demo_run", "--preset", "pilot"])
     assert res_stats.exit_code == 0, res_stats.output
     assert "narrative" in res_stats.output
+    assert "Most Occurred Errors" in res_stats.output
+    assert "Unknown model" in res_stats.output
 
     res_exp = runner.invoke(
         app,
