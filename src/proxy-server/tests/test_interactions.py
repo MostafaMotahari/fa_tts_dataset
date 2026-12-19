@@ -362,3 +362,30 @@ class TestMultiKeyStickyProxy(IsolatedAsyncioTestCase):
         self.assertEqual(res.status_code, 400)
         self.assertEqual(len(self.events), 1)
         self.assertEqual(app.state.error_counts["HTTP 400: INVALID_ARGUMENT: Unknown model name"], 1)
+
+    async def test_v1beta_interactions_routing_and_failover(self):
+        seen_urls = []
+
+        async def handler(request, key, proxy):
+            seen_urls.append((str(request.url), key, proxy))
+            if key == "k1":
+                return httpx.Response(429, headers={"Retry-After": "12"}, json={"error": "rate limit"})
+            return httpx.Response(200, json={"id": "tts_ok", "status": "completed"})
+
+        relay = await self._boot(
+            ["k1", "k2"],
+            ["http://p1.invalid:8001", "http://p2.invalid:8002"],
+            handler,
+        )
+        tts_payload = {
+            "model": "gemini-3.8-flash-tts",
+            "store": False,
+            "input": "سلام دنیا",
+            "response_format": {"type": "audio"},
+        }
+        for _ in range(2):
+            res = await relay.post("/v1beta/interactions", json=tts_payload)
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()["id"], "tts_ok")
+        self.assertTrue(all(url == "https://example.invalid/api/v1beta/interactions" for url, _, _ in seen_urls))
+        self.assertEqual(seen_urls[-1][1], "k2")

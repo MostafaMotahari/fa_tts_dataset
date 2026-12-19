@@ -1,129 +1,26 @@
-"""Forward non-streaming model requests across balanced provider keys and sticky proxies."""
+"""Forward non-streaming v1 and v1beta Interactions requests across balanced keys and sticky proxies."""
 
-import json
 import logging
-import math
-import re
 import secrets
-import time
-from collections import Counter
-from email.utils import parsedate_to_datetime
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from app.errors import (
+    classify_400_failover,
+    log_upstream_http_error,
+    record_proxy_error,
+    retry_seconds,
+)
 from app.pool import key_fingerprint, sanitize_proxy_label
 
 router = APIRouter()
 logger = logging.getLogger("proxy_server.interactions")
 
 DEFAULT_API_REVISION = "2026-05-20"
-_SECRET_SCRUB_RE = re.compile(r"(?:AIza[0-9A-Za-z_-]{10,}|Bearer\s+\S+|key=[^\s&]+)")
 
 
-def _retry_seconds(value: str) -> int:
-    try:
-        if value.isdecimal():
-            return max(1, int(value))
-        return max(1, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
-    except (ValueError, TypeError, OverflowError):
-        return 2
-
-
-def _classify_400_failover(content: bytes) -> str | None:
-    """Return 'auth' or 'proxy' when HTTP 400 indicates a key or proxy-region failure."""
-    try:
-        data = json.loads(content)
-    except (ValueError, TypeError):
-        return None
-    err = data.get("error") if isinstance(data, dict) and isinstance(data.get("error"), dict) else data
-    if not isinstance(err, dict):
-        return None
-
-    parts = [str(err.get("status") or ""), str(err.get("message") or "")]
-    details = err.get("details")
-    if isinstance(details, list):
-        for item in details:
-            if isinstance(item, dict) and "reason" in item:
-                parts.append(str(item["reason"]))
-    text = " ".join(parts).lower()
-
-    if any(
-        needle in text
-        for needle in (
-            "api_key_invalid",
-            "api key not valid",
-            "api key expired",
-            "billing",
-            "service_tier",
-            "not enabled",
-        )
-    ):
-        return "auth"
-    if any(
-        needle in text
-        for needle in ("location is not supported", "failed_precondition", "unsupported region")
-    ):
-        return "proxy"
-    return None
-
-
-def _extract_error_snippet(content: bytes) -> str:
-    """Extract sanitized upstream error summary suitable for logs."""
-    try:
-        data = json.loads(content)
-    except (ValueError, TypeError):
-        text = content.decode("utf-8", errors="replace").strip()
-        if not text:
-            return ""
-        return _SECRET_SCRUB_RE.sub("[REDACTED]", " ".join(text.split()))[:180]
-
-    err = data.get("error") if isinstance(data, dict) and isinstance(data.get("error"), dict) else data
-    if isinstance(err, dict):
-        code = str(err.get("status") or err.get("code") or err.get("type") or "").strip()
-        msg = str(err.get("message") or err.get("detail") or "").strip()
-        parts = [p for p in (code, msg) if p]
-        if parts:
-            return _SECRET_SCRUB_RE.sub("[REDACTED]", ": ".join(parts))[:180]
-    return _SECRET_SCRUB_RE.sub("[REDACTED]", json.dumps(data, ensure_ascii=False))[:180]
-
-
-def _record_proxy_error(state: object, label: str) -> None:
-    counts = getattr(state, "error_counts", None)
-    if not isinstance(counts, Counter):
-        counts = Counter()
-        state.error_counts = counts  # type: ignore[attr-defined]
-    counts[label] += 1
-    total = sum(counts.values())
-    if total <= 3 or total % 10 == 0:
-        logger.warning("Top proxy errors (%d total): %s", total, counts.most_common(5))
-
-
-def _log_upstream_http_error(
-    state: object,
-    *,
-    status_code: int,
-    content: bytes,
-    model: str,
-    key_id: str,
-    proxy_id: str,
-    note: str = "",
-) -> None:
-    snippet = _extract_error_snippet(content)
-    logger.warning(
-        "Upstream HTTP %d model=%s key=%s proxy=%s%s detail=%s",
-        status_code,
-        model,
-        key_id,
-        proxy_id,
-        f" ({note})" if note else "",
-        snippet,
-    )
-    _record_proxy_error(state, f"HTTP {status_code}: {snippet}" if snippet else f"HTTP {status_code}")
-
-
-@router.post("/v1/interactions")
-async def create_interaction(request: Request) -> Response:
+async def _proxy_interactions(request: Request, *, api_version: str) -> Response:
     state = request.app.state
     supplied = request.headers.get("x-goog-api-key", "")
     if not secrets.compare_digest(supplied.encode(), state.config.relay_token.encode()):
@@ -141,7 +38,7 @@ async def create_interaction(request: Request) -> Response:
     try:
         keys = state.config.provider_keys()
     except ValueError:
-        _record_proxy_error(state, "HTTP 503: Provider key file unavailable")
+        record_proxy_error(state, logger, "HTTP 503: Provider key file unavailable")
         raise HTTPException(503, "Provider key file unavailable") from None
 
     pool = state.pool
@@ -156,6 +53,7 @@ async def create_interaction(request: Request) -> Response:
     last_error: tuple[int, str] | None = None
     saw_rate_limit = False
     model_name = body["model"].strip()
+    upstream_path = f"{api_version}/interactions"
 
     while len(tried_keys) < len(keys):
         picked = pool.acquire_slot(exclude_keys=tried_keys)
@@ -168,7 +66,7 @@ async def create_interaction(request: Request) -> Response:
 
         try:
             upstream = await client.post(
-                "interactions",
+                upstream_path,
                 headers={"x-goog-api-key": slot.key, "Api-Revision": api_revision},
                 json=body,
             )
@@ -176,7 +74,7 @@ async def create_interaction(request: Request) -> Response:
             pool.mark_proxy_error(slot)
             last_error = (504, "Provider request timed out")
             logger.warning("Upstream timeout model=%s key=%s proxy=%s", model_name, key_id, proxy_id)
-            _record_proxy_error(state, "timeout:504")
+            record_proxy_error(state, logger, "timeout:504")
             continue
         except httpx.RequestError as exc:
             pool.mark_proxy_error(slot)
@@ -188,7 +86,7 @@ async def create_interaction(request: Request) -> Response:
                 proxy_id,
                 type(exc).__name__,
             )
-            _record_proxy_error(state, f"connect:{type(exc).__name__}")
+            record_proxy_error(state, logger, f"connect:{type(exc).__name__}")
             continue
         finally:
             pool.release_slot(slot)
@@ -197,16 +95,17 @@ async def create_interaction(request: Request) -> Response:
             pool.mark_proxy_error(slot)
             last_error = (502, "Unexpected provider redirect")
             logger.warning("Upstream redirect model=%s key=%s proxy=%s", model_name, key_id, proxy_id)
-            _record_proxy_error(state, "redirect:502")
+            record_proxy_error(state, logger, "redirect:502")
             continue
 
         if upstream.status_code == 429:
-            delay = _retry_seconds(upstream.headers.get("retry-after", ""))
+            delay = retry_seconds(upstream.headers.get("retry-after", ""))
             pool.mark_rate_limited(slot, delay)
             saw_rate_limit = True
             last_upstream = upstream
-            _log_upstream_http_error(
+            log_upstream_http_error(
                 state,
+                logger,
                 status_code=429,
                 content=upstream.content,
                 model=model_name,
@@ -219,8 +118,9 @@ async def create_interaction(request: Request) -> Response:
         if upstream.status_code in (401, 403):
             pool.mark_auth_failed(slot)
             last_upstream = upstream
-            _log_upstream_http_error(
+            log_upstream_http_error(
                 state,
+                logger,
                 status_code=upstream.status_code,
                 content=upstream.content,
                 model=model_name,
@@ -230,10 +130,11 @@ async def create_interaction(request: Request) -> Response:
             )
             continue
 
-        elif upstream.status_code == 400:
-            kind = _classify_400_failover(upstream.content)
-            _log_upstream_http_error(
+        if upstream.status_code == 400:
+            kind = classify_400_failover(upstream.content)
+            log_upstream_http_error(
                 state,
+                logger,
                 status_code=400,
                 content=upstream.content,
                 model=model_name,
@@ -253,8 +154,9 @@ async def create_interaction(request: Request) -> Response:
         elif upstream.status_code in (500, 502, 503, 504):
             pool.mark_proxy_error(slot)
             last_upstream = upstream
-            _log_upstream_http_error(
+            log_upstream_http_error(
                 state,
+                logger,
                 status_code=upstream.status_code,
                 content=upstream.content,
                 model=model_name,
@@ -264,8 +166,9 @@ async def create_interaction(request: Request) -> Response:
             continue
 
         elif upstream.status_code >= 400:
-            _log_upstream_http_error(
+            log_upstream_http_error(
                 state,
+                logger,
                 status_code=upstream.status_code,
                 content=upstream.content,
                 model=model_name,
@@ -297,5 +200,17 @@ async def create_interaction(request: Request) -> Response:
     if last_error is not None:
         raise HTTPException(last_error[0], last_error[1])
 
-    _record_proxy_error(state, "HTTP 503: No healthy provider keys available")
+    record_proxy_error(state, logger, "HTTP 503: No healthy provider keys available")
     raise HTTPException(503, "No healthy provider keys available")
+
+
+@router.post("/v1/interactions")
+async def create_interaction_v1(request: Request) -> Response:
+    """Proxy v1 Interactions requests."""
+    return await _proxy_interactions(request, api_version="v1")
+
+
+@router.post("/v1beta/interactions")
+async def create_interaction_v1beta(request: Request) -> Response:
+    """Proxy v1beta Interactions requests (required for Gemini 3.8 TTS models)."""
+    return await _proxy_interactions(request, api_version="v1beta")

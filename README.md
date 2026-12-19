@@ -16,10 +16,11 @@ Generates, validates, deduplicates, and tracks up to **500 hours** (~300,000 utt
 ## Docker with one Interactions-compatible provider
 
 Run `docker compose` from this directory. The `generator` container calls
-`http://proxy-server:8000/v1/interactions` on a private Docker network.
+`http://proxy-server:8000` on a private Docker network (`POST /v1/interactions`,
+`POST /v1beta/interactions`, and `WebSocket /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`).
 Only `proxy-server` can reach the provider. Neither service publishes a host port.
-The proxy has two routes, `POST /v1/interactions` and `GET /health`. It has no
-database. The generator keeps its resumable SQLite state and JSONL files under
+The proxy has `GET /health` alongside those three relay routes and keeps no database.
+The generator keeps its resumable SQLite state, audio `.wav` files, and JSONL manifests under
 `./output/<run-name>/`.
 
 ### Configuration
@@ -187,3 +188,42 @@ For example, if the project has capacity for 30 requests per minute, try a short
    .venv/bin/fa-tts validate output/fa_tts_500h/dataset.jsonl
    .venv/bin/fa-tts export --run-name fa_tts_500h
    ```
+
+## Audio Synthesis (Gemini 4 Live & Gemini 3.8 TTS)
+
+Convert validated utterances in an existing run (`output/<run-name>/state.db`) into **24 kHz 16-bit mono WAV** files under `output/<run-name>/audio/<category>/<id>.wav`, with resumable state in `output/<run-name>/audio_state.db` and `audio_manifest.jsonl`.
+
+Run separate categories with `gemini-4-live` (Live WebSocket API) or dedicated TTS models (`gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts` via `v1beta` Interactions) through the proxy:
+
+```bash
+docker compose up -d --wait --build proxy-server
+
+# Non-challenging prose with Gemini 4 Live (reads normalized_text by default)
+docker compose run --rm generator generate-audio \
+  --run-name pilot \
+  --category narrative \
+  --model gemini-4-live \
+  --voice Kore \
+  --max-items 10
+
+# Challenging categories with dedicated Gemini 3.8 Flash TTS
+docker compose run --rm generator generate-audio \
+  --run-name pilot \
+  --category g2p_trap,numeric,code_switch \
+  --model gemini-3.8-flash-tts \
+  --voice Kore
+
+# Or override models per category in a single run
+docker compose run --rm generator generate-audio \
+  --run-name pilot \
+  --model gemini-4-live \
+  --category-model g2p_trap=gemini-3.8-flash-tts \
+  --category-model numeric=gemini-3.8-flash-tts
+
+# Monitor audio progress, cost, and top QA/API errors
+docker compose run --rm --no-deps generator audio-stats --run-name pilot
+
+# Offline backup / manifest recovery
+docker compose run --rm --no-deps generator audio-backup --run-name pilot
+docker compose run --rm --no-deps generator audio-recover --run-name pilot
+```

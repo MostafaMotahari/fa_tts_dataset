@@ -115,3 +115,54 @@ def test_interactions_relay_uses_only_local_token(tmp_path, monkeypatch):
         assert options["base_url"] == "http://proxy-server:8000"
         assert options["async_client_args"] == {"trust_env": False, "follow_redirects": False}
         assert options["retry_options"]["attempts"] == 1
+
+
+def test_cli_generate_audio_stats_backup_and_recover(tmp_path: Path, monkeypatch) -> None:
+    import array
+    import math
+
+    monkeypatch.setenv("FA_TTS_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setenv("GEMINI_API_KEY", "test_secret")
+
+    run_dir = tmp_path / "audio_cli_run"
+    db = StateDB(run_dir / "state.db")
+    exp = DatasetExporter(run_dir)
+    valid = [validate_utterance(ex).row for ex in FEW_SHOT_EXAMPLES]
+    acc, _ = db.register_validated_rows([r for r in valid if r is not None])
+    exp.append_accepted(acc)
+    db.close()
+
+    pcm = array.array("h", (int(8000 * math.sin(2.0 * math.pi * 220.0 * i / 24000)) for i in range(24000 * 3))).tobytes()
+
+    class _FakeLiveClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def synthesize_raw(self, row, *, text, model, voice, language_code):
+            return pcm, "audio/l16;rate=24000", text, 15, 60, 60, 0, 25.0, 0.001
+
+    with (
+        patch("fa_tts_dataset.cli.build_live_client", return_value=SimpleNamespace()),
+        patch("fa_tts_dataset.cli.GeminiLiveAudioClient", _FakeLiveClient),
+    ):
+        res_gen = runner.invoke(
+            app,
+            ["generate-audio", "--run-name", "audio_cli_run", "--category", "narrative", "--model", "gemini-4-live"],
+        )
+    assert res_gen.exit_code == 0, res_gen.output
+    assert (run_dir / "audio" / "narrative" / "narr_000001.wav").is_file()
+    assert (run_dir / "audio_manifest.jsonl").is_file()
+
+    res_stats = runner.invoke(app, ["audio-stats", "--run-name", "audio_cli_run"])
+    assert res_stats.exit_code == 0, res_stats.output
+    assert "narrative" in res_stats.output
+
+    res_bak = runner.invoke(app, ["audio-backup", "--run-name", "audio_cli_run"])
+    assert res_bak.exit_code == 0, res_bak.output
+
+    (run_dir / "audio_manifest.jsonl").unlink()
+    res_rec = runner.invoke(app, ["audio-recover", "--run-name", "audio_cli_run"])
+    assert res_rec.exit_code == 0, res_rec.output
+    assert (run_dir / "audio_manifest.jsonl").is_file()
+    assert runner.invoke(app, ["generate-audio", "--run-name", "missing_run"]).exit_code == 2
+    assert runner.invoke(app, ["generate-audio", "--run-name", "audio_cli_run", "--category", "bogus"]).exit_code == 2

@@ -35,6 +35,13 @@ def atomic_text(destination: Path) -> Iterator[TextIO]:
         yield file
 
 
+def atomic_bytes(destination: Path, data: bytes) -> None:
+    """Atomically write binary bytes and fsync file and parent directory."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_path(destination) as tmp:
+        tmp.write_bytes(data)
+
+
 def snapshot(source: sqlite3.Connection, destination: Path) -> None:
     """Include committed WAL data in a verified, standalone SQLite snapshot."""
     if source.in_transaction:

@@ -12,6 +12,7 @@ from fa_tts_dataset.schemas import Category, Register, Tone
 ExecutionMode = Literal["flex", "standard", "batch"]
 ThinkingLevel = Literal["minimal", "low", "medium", "high"]
 ScalePresetName = Literal["pilot", "studio", "scale"]
+TextFieldChoice = Literal["normalized", "diacritized", "raw"]
 
 SCALE_PRESETS: dict[ScalePresetName, float] = {
     "pilot": 1.0,
@@ -144,6 +145,59 @@ def estimate_cost_usd(
     return pricing.estimate_cost_usd(input_tokens, output_tokens, mode)
 
 
+@dataclass(frozen=True, slots=True)
+class AudioModelPricing:
+    """USD pricing per 1M tokens for audio/TTS synthesis models."""
+
+    text_input_per_1m: float
+    text_output_per_1m: float
+    audio_output_per_1m: float
+
+    def estimate_cost_usd(
+        self,
+        input_tokens: int,
+        text_output_tokens: int,
+        audio_output_tokens: int,
+    ) -> float:
+        in_cost = (input_tokens / 1_000_000.0) * self.text_input_per_1m
+        txt_cost = (text_output_tokens / 1_000_000.0) * self.text_output_per_1m
+        aud_cost = (audio_output_tokens / 1_000_000.0) * self.audio_output_per_1m
+        return round(in_cost + txt_cost + aud_cost, 6)
+
+
+# Reference rates from Gemini API pricing docs (USD per 1M tokens, Standard tier, 2026).
+AUDIO_MODEL_PRICING: dict[str, AudioModelPricing] = {
+    "gemini-4-live": AudioModelPricing(
+        text_input_per_1m=0.75,
+        text_output_per_1m=4.50,
+        audio_output_per_1m=12.00,
+    ),
+    "gemini-3.8-flash-tts": AudioModelPricing(
+        text_input_per_1m=0.50,
+        text_output_per_1m=0.0,
+        audio_output_per_1m=9.00,
+    ),
+    "gemini-3.8-flash-lite-tts": AudioModelPricing(
+        text_input_per_1m=0.50,
+        text_output_per_1m=0.0,
+        audio_output_per_1m=6.00,
+    ),
+}
+
+
+def estimate_audio_cost_usd(
+    model: str,
+    input_tokens: int,
+    text_output_tokens: int,
+    audio_output_tokens: int,
+) -> float | None:
+    """Return estimated USD audio synthesis cost if model pricing is registered."""
+    pricing = AUDIO_MODEL_PRICING.get(model)
+    if pricing is None:
+        return None
+    return pricing.estimate_cost_usd(input_tokens, text_output_tokens, audio_output_tokens)
+
+
 class AppSettings(BaseSettings):
     """Runtime settings populated from environment variables and .env."""
 
@@ -169,3 +223,13 @@ class AppSettings(BaseSettings):
     output_dir: Path = Path("output")
     max_retries: int = 6
     continue_on_all_errors: bool = False
+
+    audio_model: str = "gemini-4-live"
+    audio_voice: str = "Kore"
+    audio_language_code: str = "fa-IR"
+    audio_text_field: TextFieldChoice = "normalized"
+    audio_concurrency: int = Field(default=4, ge=1)
+    audio_requests_per_minute: int | None = Field(default=None, ge=1)
+    audio_max_retries: int = Field(default=5, ge=1)
+    audio_max_qa_retries: int = Field(default=2, ge=0)
+    audio_min_transcript_similarity: float = Field(default=0.45, ge=0.0, le=1.0)

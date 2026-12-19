@@ -7,6 +7,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from google import genai
@@ -113,13 +114,19 @@ def build_genai_client(
     )
 
 
+def read_relay_token(token_file: Path) -> str:
+    """Read and validate the local proxy relay token."""
+    token = token_file.read_text(encoding="utf-8").strip()
+    if not token or not token.isascii() or not token.isprintable() or " " in token:
+        raise ValueError("Invalid local relay token file.")
+    return token
+
+
 def build_interactions_client(settings: AppSettings) -> genai.Client:
     """Use the local authenticated relay when configured, or call Gemini directly."""
     if not settings.proxy_url:
         return build_genai_client(settings.gemini_api_key, timeout_seconds=settings.timeout_seconds)
-    token = settings.proxy_token_file.read_text(encoding="utf-8").strip()
-    if not token or not token.isascii() or not token.isprintable() or " " in token:
-        raise ValueError("Invalid local relay token file.")
+    token = read_relay_token(settings.proxy_token_file)
 
     # Use only the private relay token and keep Docker traffic off system proxies.
     return genai.Client(
@@ -134,6 +141,43 @@ def build_interactions_client(settings: AppSettings) -> genai.Client:
             "retry_options": {"attempts": 1},
         },
     )
+
+
+def build_live_client(settings: AppSettings) -> genai.Client:
+    """Build a v1beta genai.Client configured for Live WebSocket connections."""
+    if not settings.proxy_url:
+        resolved_key = (
+            settings.gemini_api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        )
+        if not resolved_key:
+            raise ValueError("Missing GEMINI_API_KEY. Set it in your environment or .env file.")
+        http_opts = _resolve_proxy_http_options(settings.timeout_seconds)
+        http_opts["api_version"] = "v1beta"
+        return genai.Client(api_key=resolved_key, http_options=http_opts)
+
+    token = read_relay_token(settings.proxy_token_file)
+    base_url = settings.proxy_url.rstrip("/")
+    client = genai.Client(
+        vertexai=False,
+        api_key=token,
+        http_options={
+            "base_url": base_url,
+            "api_version": "v1beta",
+            "timeout": int(settings.timeout_seconds * 1000),
+            "client_args": {"trust_env": False, "follow_redirects": False},
+            "async_client_args": {"trust_env": False, "follow_redirects": False, "proxy": None},
+            "retry_options": {"attempts": 1},
+        },
+    )
+
+    # google-genai forces http:// -> wss:// and passes ssl=... which rejects ws:// local Docker relays.
+    if base_url.startswith(("http://", "ws://")):
+        ws_base = "ws://" + base_url.removeprefix("http://").removeprefix("ws://")
+        api_client = getattr(client, "_api_client", None)
+        if api_client is not None:
+            api_client._websocket_base_url = lambda _opts=None, _ws_base=ws_base: _ws_base
+            api_client._websocket_ssl_ctx = {"proxy": None}
+    return client
 
 
 def strip_json_fences(raw_text: str) -> str:
@@ -167,6 +211,29 @@ def extract_interaction_usage(interaction: Any) -> tuple[int, int, int]:
     return in_tok, billable_out, thought_tok
 
 
+class AsyncRequestPacer:
+    """Shared async request-start pacer with coordinated rate-limit cooldown."""
+
+    def __init__(self, requests_per_minute: int | None = None) -> None:
+        if requests_per_minute is not None and requests_per_minute < 1:
+            raise ValueError("requests_per_minute must be positive")
+        self._interval = 60.0 / requests_per_minute if requests_per_minute else 0.0
+        self._start_lock = asyncio.Lock()
+        self._next_start = 0.0
+
+    async def wait_for_start(self) -> None:
+        """Space starts across all workers and retries, leaving network I/O concurrent."""
+        async with self._start_lock:
+            while (delay := self._next_start - time.monotonic()) > 0:
+                await asyncio.sleep(delay)
+            self._next_start = time.monotonic() + self._interval
+
+    def push_cooldown(self, delay_seconds: float) -> None:
+        """Defer the next start across all workers when upstream throttles or degrades."""
+        if delay_seconds > 0:
+            self._next_start = max(self._next_start, time.monotonic() + delay_seconds)
+
+
 class GeminiInteractionsClient:
     """Async batch generator wrapping `client.aio.interactions.create`."""
 
@@ -177,21 +244,22 @@ class GeminiInteractionsClient:
         max_retries: int = 4,
         requests_per_minute: int | None = None,
     ) -> None:
-        if requests_per_minute is not None and requests_per_minute < 1:
-            raise ValueError("requests_per_minute must be positive")
         self._client = client
         self._max_retries = max_retries
         self._schema = GeneratedBatch.inline_json_schema()
-        self._interval = 60.0 / requests_per_minute if requests_per_minute else 0.0
-        self._start_lock = asyncio.Lock()
-        self._next_start = 0.0
+        self._pacer = AsyncRequestPacer(requests_per_minute)
+
+    @property
+    def _next_start(self) -> float:
+        return self._pacer._next_start
+
+    @_next_start.setter
+    def _next_start(self, value: float) -> None:
+        self._pacer._next_start = value
 
     async def _wait_for_start(self) -> None:
         """Space starts across all workers and retries, leaving network I/O concurrent."""
-        async with self._start_lock:
-            while (delay := self._next_start - time.monotonic()) > 0:
-                await asyncio.sleep(delay)
-            self._next_start = time.monotonic() + self._interval
+        await self._pacer.wait_for_start()
 
     async def generate_batch(
         self,

@@ -9,7 +9,8 @@ from fastapi import FastAPI
 
 from app.config import Settings
 from app.pool import KeyProxyPool
-from app.router_interactions import router
+from app.router_interactions import router as interactions_router
+from app.router_live import router as live_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,7 +30,7 @@ async def lifespan(app: FastAPI):
         for proxy_url in proxy_targets:
             client = await stack.enter_async_context(
                 httpx.AsyncClient(
-                    base_url=config.base_url,
+                    base_url=config.api_root_url,
                     proxy=proxy_url,
                     timeout=httpx.Timeout(600, connect=15),
                     trust_env=False,
@@ -41,12 +42,13 @@ async def lifespan(app: FastAPI):
         app.state.config = config
         app.state.error_counts = Counter()
         app.state.pool = KeyProxyPool(clients_by_proxy, initial_keys=config.provider_keys())
-        logger.info("Relay ready: target=%s proxies=%d", config.base_url, len(clients_by_proxy))
+        logger.info("Relay ready: target=%s proxies=%d", config.api_root_url, len(clients_by_proxy))
         yield
 
 
 app = FastAPI(lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None)
-app.include_router(router)
+app.include_router(interactions_router)
+app.include_router(live_router)
 
 
 @app.get("/health")
